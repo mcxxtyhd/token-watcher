@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect, Signal, QSize, QThread, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import QEvent, Qt, QTimer, QPoint, QRect, Signal, QSize, QThread, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -63,7 +63,7 @@ from PySide6.QtWidgets import (
 
 from providers import build_provider, ProviderSnapshot
 from providers.base import ProviderBase
-from providers.volcengine_cdp import LOGIN_PORT, DEFAULT_PORT
+from providers.volcengine_cdp import DEFAULT_PORT, login_port_for
 
 _log = logging.getLogger("monitor")
 if not _log.handlers:
@@ -227,6 +227,86 @@ def _default_label_for(ptype: str) -> str:
     return f"{prefix}-{count}"
 
 
+def _thread_alive(t) -> bool:
+    """isRunning() that survives deleteLater'd threads.
+
+    Probe/closer threads wire finished->deleteLater, so a completed thread's
+    C++ object is destroyed while its Python wrapper can still sit in the
+    dialog's probe lists. Calling isRunning() on such a wrapper raises
+    RuntimeError (libshiboken "already deleted") -- which used to abort
+    _on_volc_probe_ok BEFORE login_completed.emit(), silently skipping the
+    ball refresh on login.
+    """
+    try:
+        return t.isRunning()
+    except RuntimeError:
+        return False
+
+
+# Threads that outlived their dialog (see SettingsDialog._teardown_async_threads):
+# destroying a RUNNING QThread aborts the process, so a probe/closer still
+# mid-run when the dialog closes is parked here until it finishes on its own
+# (finished -> deleteLater frees the C++ object). Keeping a reference also
+# stops Python from GC'ing the wrapper early.
+_ORPHAN_THREADS: list = []
+
+
+def _claimed_ports(entry: dict) -> tuple[int, ...]:
+    """CDP ports a provider entry owns. volcengine claims a PAIR (headless
+    port + 1 = its visible-login-window port), so a second instance never
+    collides with the first's login window."""
+    ptype = entry.get("type", "")
+    creds = entry.get("credentials", {})
+    if ptype == "volcengine":
+        h = int(creds.get("cdp_port", 9334))
+        return (h, h + 1)
+    return (int(creds.get("cdp_port", 9333)),)
+
+
+def _used_cdp_ports(providers: list[dict]) -> set[int]:
+    """Every CDP port currently claimed across all CDP-based providers."""
+    used: set[int] = set()
+    for p in providers:
+        used.update(_claimed_ports(p))
+    return used
+
+
+def _allocate_cdp_port(providers: list[dict], ptype: str) -> int:
+    """Port for a NEW provider of `ptype`: the default base, bumped past
+    every port already claimed (volcengine claims two, qoder one)."""
+    used = _used_cdp_ports(providers)
+    if ptype == "volcengine":
+        base = 9334
+        while base in used or (base + 1) in used:
+            base += 1
+        return base
+    base = 9333
+    while base in used:
+        base += 1
+    return base
+
+
+def _cdp_port_conflict(providers: list[dict], idx: int) -> str | None:
+    """Conflict message if provider `idx`'s CDP port(s) collide with
+    another CDP-based provider's, else None.
+
+    CDP ports are global: two Chrome processes on the same port fight for
+    the debug endpoint, and volcengine's login window sits on headless+1,
+    so a qoder at that port is a real collision too.
+    """
+    p = providers[idx]
+    if p.get("type", "") not in ("qoder", "volcengine"):
+        return None
+    mine = set(_claimed_ports(p))
+    for i, q in enumerate(providers):
+        if i == idx or q.get("type", "") not in ("qoder", "volcengine"):
+            continue
+        if mine & set(_claimed_ports(q)):
+            name = q.get("label") or q.get("id", "?")
+            return f"CDP 端口与「{name}」冲突，请修改 cdp_port（或在 config.json 中调整）"
+    return None
+
+
 def _auto_labels() -> dict:
     """{provider_id: display_label} for every configured provider.
 
@@ -313,6 +393,38 @@ _app_config: dict = {}
 # FloatBall
 # ---------------------------------------------------------------------------
 
+_user32 = None  # cached WinDLL("user32") with SetWindowPos argtypes set
+
+
+def _set_window_topmost(hwnd: int) -> bool:
+    """Re-insert a window into the topmost z-order band (no move/size/activate).
+
+    argtypes must be declared: without them ctypes passes -1 (HWND_TOPMOST)
+    as a 32-bit C int, which truncates to 0x00000000FFFFFFFF on x64 and the
+    call fails with an invalid handle -- silently, since callers ignore the
+    BOOL return at their peril.
+    """
+    global _user32
+    import ctypes
+    from ctypes import wintypes
+
+    if _user32 is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u.SetWindowPos.restype = wintypes.BOOL
+        _user32 = u
+    SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
+
+    return bool(_user32.SetWindowPos(
+        wintypes.HWND(hwnd), wintypes.HWND(-1), 0, 0, 0, 0,
+        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+    ))
+
+
 class FloatBall(QWidget):
     level_cycled = Signal()
     hovered = Signal(bool)
@@ -362,6 +474,75 @@ class FloatBall(QWidget):
     _DOCK_IDLE_MS = 1500      # idle time before auto-dock kicks in
     _DOCK_POST_DRAG_MS = 2000 # grace period after the user drops the ball
     _DOCK_ANIM_MS = 220       # slide animation duration
+
+    # --- Topmost self-healing ---
+    # Windows can silently drop a topmost tool window below ordinary windows:
+    # the WS_EX_TOPMOST bit stays set but the z-order placement is lost (seen
+    # live on 2026-09-09 after a virtual-desktop switch). The ball then
+    # vanishes behind whatever window covers it while the process keeps
+    # running normally. Re-inserting the window into the topmost band is a
+    # cheap no-op when the placement is already correct.
+    def assert_topmost(self):
+        if sys.platform != "win32":
+            return
+        try:
+            if not _set_window_topmost(int(self.winId())):
+                _log.debug("assert_topmost SetWindowPos failed")
+        except Exception:
+            _log.debug("assert_topmost failed", exc_info=True)
+
+    # --- Wake / display-change self-healing ---
+    # After sleep/lock the display stack renegotiates: DPI can briefly flip
+    # (150% -> 100% -> 150%), topmost z-order gets scrambled, and the ball
+    # can end up drawn at the wrong spot -- observed live at bottom-center
+    # while its real logical position was bottom-right (the real physical
+    # position divided by 1.5). A drag "fixed" it because dragging forces Qt
+    # to recompute and re-push geometry to the native window. resync_display
+    # does the same push programmatically.
+    _WM_POWERBROADCAST = 0x0218
+    _WM_DISPLAYCHANGE = 0x007E
+    _MSG_OFF_MESSAGE = 8   # x64 MSG layout: HWND(8) then UINT message
+    _MSG_OFF_WPARAM = 16
+
+    def resync_display(self):
+        """Re-push geometry + topmost so the native window matches Qt state."""
+        try:
+            self.assert_topmost()
+            wh = self.windowHandle()
+            if wh is not None:
+                # Force QWindow -> native SetWindowPos even when the widget
+                # layer believes nothing changed (no-op moves get skipped).
+                wh.setGeometry(self.geometry())
+            self.update()
+        except Exception:
+            _log.debug("resync_display failed", exc_info=True)
+
+    def event(self, e):
+        if e.type() in (
+            QEvent.Type.DevicePixelRatioChange,
+            QEvent.Type.ScreenChangeInternal,
+        ):
+            # Qt re-lays out first; re-push the native side right after.
+            QTimer.singleShot(0, self.resync_display)
+        return super().event(e)
+
+    def nativeEvent(self, eventType, message):
+        try:
+            if (
+                sys.platform == "win32"
+                and bytes(eventType).lower() == b"windows_generic_msg"
+            ):
+                import ctypes
+
+                addr = int(message)
+                code = ctypes.c_uint.from_address(
+                    addr + self._MSG_OFF_MESSAGE
+                ).value
+                if code in (self._WM_POWERBROADCAST, self._WM_DISPLAYCHANGE):
+                    QTimer.singleShot(0, self.resync_display)
+        except Exception:
+            _log.debug("nativeEvent probe failed", exc_info=True)
+        return super().nativeEvent(eventType, message)
 
     def start_dock_watch(self):
         """Begin polling for edge docking. Call once after show()."""
@@ -962,25 +1143,30 @@ class _QoderCookieProbe(QThread):
 
     Polled every 3 s after the user clicks "打开 Qoder 登录窗口" so the
     settings dialog's status line flips to ✓ as soon as login completes.
+
+    Carries the provider id it probed: with multiple qoder accounts the
+    user may switch the editor mid-poll, and a stale probe must be ignored
+    by the handlers (it belongs to a provider that is no longer edited).
     """
 
-    ok = Signal()
-    fail = Signal(str)
+    ok = Signal(str)  # provider_id
+    fail = Signal(str, str)  # provider_id, message
 
-    def __init__(self, port: int, parent=None):
+    def __init__(self, port: int, provider_id: str, parent=None):
         super().__init__(parent)
         self._port = port
+        self._provider_id = provider_id
 
     def run(self) -> None:
         from providers.qoder import QoderCdp
 
         try:
             if QoderCdp(self._port).has_session_cookie():
-                self.ok.emit()
+                self.ok.emit(self._provider_id)
             else:
-                self.fail.emit("no cookie")
+                self.fail.emit(self._provider_id, "no cookie")
         except Exception as e:
-            self.fail.emit(str(e))
+            self.fail.emit(self._provider_id, str(e))
 
 
 class _QoderCloseBrowser(QThread):
@@ -994,15 +1180,24 @@ class _QoderCloseBrowser(QThread):
     race where a fetch starts before this thread finishes.
     """
 
-    def __init__(self, port: int, parent=None):
+    def __init__(self, port: int, profile_dir=None, parent=None):
         super().__init__(parent)
         self._port = port
+        self._profile_dir = profile_dir
 
     def run(self) -> None:
-        from providers.qoder import QoderCdp, close_browser
+        from providers.qoder import QoderCdp, close_browser, profile_op
 
         try:
-            close_browser(QoderCdp(self._port))
+            # Hold THIS instance's profile lock -- the SAME lock fetch() uses
+            # (multi-account split the single profile lock per profile dir).
+            # A concurrent fetch() respawning headless Chrome mid-close would
+            # otherwise race this close for the profile's Chrome singleton
+            # (one of the two dies -> flash-close / spawn timeout).
+            # ProfileBusy just means a fetch holds it -- harmless, the fetch
+            # closes the logged-in window itself in that case.
+            with profile_op(profile_dir=self._profile_dir):
+                close_browser(QoderCdp(self._port, profile_dir=self._profile_dir))
         except Exception:
             pass
 
@@ -1027,12 +1222,17 @@ class _VolcengineLoginCheck(QThread):
     but the parse failed -- caller should fall back to refresh().
     """
 
-    ok = Signal(object)
-    fail = Signal(str)
+    ok = Signal(str, object)  # provider_id, snapshot_or_none
+    fail = Signal(str, str)   # provider_id, message
 
-    def __init__(self, port: int, provider=None, require_window: bool = False, parent=None):
+    def __init__(self, headless_port: int, login_port: int, profile_dir,
+                 provider=None, require_window: bool = False,
+                 provider_id: str | None = None, parent=None):
         super().__init__(parent)
-        self._port = port
+        self._headless_port = headless_port
+        self._login_port = login_port
+        self._profile_dir = profile_dir
+        self._provider_id = provider_id
         # True while polling the login flow: the login window must be open,
         # so if it's gone the probe fails fast instead of spawning headless
         # Chrome for a login the user already gave up on.
@@ -1044,7 +1244,6 @@ class _VolcengineLoginCheck(QThread):
 
     def run(self) -> None:
         from providers.volcengine_cdp import (
-            DEFAULT_PORT,
             ProfileBusy,
             VolcengineCdp,
             profile_op,
@@ -1052,27 +1251,21 @@ class _VolcengineLoginCheck(QThread):
         )
 
         try:
-            cdp = VolcengineCdp(self._port)
-            if self._port == DEFAULT_PORT:
-                # Headless polling Chrome is the session holder: make sure
-                # it's up (no-op when alive) and verify there. A fresh
-                # headless instance only has about:blank, so the check
-                # must be allowed to open a (invisible) tab.
-                with profile_op():
-                    cdp.spawn(headless=True)
-                    res = cdp.verify_session(allow_navigate=True)
-            elif cdp.is_alive():
-                res = cdp.verify_session()
+            login_cdp = VolcengineCdp(self._login_port, self._profile_dir)
+            if login_cdp.is_alive(timeout=0.5):
+                res = login_cdp.verify_session()
             elif self._require_window:
-                self.fail.emit("登录窗口已关闭")
+                self.fail.emit(self._provider_id, "登录窗口已关闭")
                 return
             else:
-                # No login window open: the headless polling Chrome is the
-                # session holder. spawn() is a no-op when it's already up.
-                cdp = VolcengineCdp(DEFAULT_PORT)
-                with profile_op():
-                    cdp.spawn(headless=True)
-                    res = cdp.verify_session(allow_navigate=True)
+                # No login window open: THIS instance's headless polling
+                # Chrome is the session holder. spawn() is a no-op when it's
+                # already up. A fresh headless instance only has about:blank,
+                # so the check must be allowed to open an (invisible) tab.
+                headless = VolcengineCdp(self._headless_port, self._profile_dir)
+                with profile_op(profile_dir=self._profile_dir):
+                    headless.spawn(headless=True)
+                    res = headless.verify_session(allow_navigate=True)
             if session_is_valid(res):
                 # Forward the parsed snapshot if we can -- the dialog will
                 # use it instead of triggering a redundant headless fetch.
@@ -1083,15 +1276,16 @@ class _VolcengineLoginCheck(QThread):
                     except Exception as parse_err:
                         _log.warning(f"probe: parse_result failed, "
                                      f"caller will fall back to refresh: {parse_err}")
-                self.ok.emit(snap)
+                self.ok.emit(self._provider_id, snap)
             else:
-                self.fail.emit(f"verify: status={res and res.get('status')}")
+                self.fail.emit(self._provider_id,
+                               f"verify: status={res and res.get('status')}")
         except ProfileBusy:
             # A fetch cycle or the login button holds the profile; retry on
             # the next poll tick instead of failing loudly.
-            self.fail.emit("系统正忙，稍后自动重试")
+            self.fail.emit(self._provider_id, "系统正忙，稍后自动重试")
         except Exception as e:
-            self.fail.emit(str(e))
+            self.fail.emit(self._provider_id, str(e))
 
 
 class _FetchWorker(QThread):
@@ -1103,10 +1297,13 @@ class _FetchWorker(QThread):
     froze the whole app -- including the modal settings dialog -- whenever a
     poll coincided with a slow or stuck Chrome.
 
-    Emits ``done`` with {provider_id: ProviderSnapshot} when all providers
-    finished. A provider whose fetch raised LoginWindowOpen (volcengine login
-    window open, user mid-login) is simply omitted: the ball keeps the last
-    good snapshot instead of flashing an error.
+    Emits ``done`` with {provider_id: ProviderSnapshot} as each provider
+    finishes (one emit per provider, a single-item dict). The ball only
+    renders the primary provider, so emitting incrementally lets a fast
+    primary land on screen without waiting out the slowest CDP provider
+    in the cycle. A provider whose fetch raised LoginWindowOpen (volcengine
+    login window open, user mid-login) is simply omitted: the ball keeps
+    the last good snapshot instead of flashing an error.
     """
 
     done = Signal(dict)
@@ -1118,23 +1315,22 @@ class _FetchWorker(QThread):
     def run(self) -> None:
         from providers.volcengine_cdp import LoginWindowOpen
 
-        snaps: dict = {}
         for pid, p in self._providers.items():
             try:
                 snap = p.fetch()
-                snaps[pid] = snap
                 if snap.ok:
                     _log.debug(f"fetch {pid}: ok ({len(snap.levels)} levels)")
                 else:
                     _log.warning(f"fetch {pid}: not ok - {snap.error}")
             except LoginWindowOpen as e:
                 _log.info(f"fetch {pid}: skipped ({e})")
+                continue
             except Exception as e:
                 _log.warning(f"fetch {pid}: exception {type(e).__name__}: {e}")
-                snaps[pid] = ProviderSnapshot(
+                snap = ProviderSnapshot(
                     provider_id=pid, ok=False, error=str(e)
                 )
-        self.done.emit(snaps)
+            self.done.emit({pid: snap})
 
 
 class SettingsDialog(QDialog):
@@ -1772,23 +1968,48 @@ class SettingsDialog(QDialog):
         self.label_edit.setText(label)
         c = p.get("credentials", {})
         # Show only relevant credential fields based on provider type.
+        # Switching the editor must also cancel any in-flight login poll of
+        # the PREVIOUS provider (its probes are ignored via provider_id).
+        self._volc_poll.stop()
+        self._qoder_poll.stop()
         if ptype == "volcengine":
             self.volc_frame.show()
             self.key_frame.hide()
             self.qoder_frame.hide()
-            # Start a probe against the LOGIN_PORT (visible login window)
-            # so the status reflects the live state of that Chrome: if it
-            # has the session cookie, status flips to logged_in; otherwise
-            # the user needs to click 打开登录窗口. Mirrors the qoder probe.
+            # Start a probe against THIS instance's login-window port so the
+            # status reflects the live state of that Chrome: if it has a
+            # valid session, status flips to logged_in; otherwise the user
+            # needs to click 打开登录窗口. Mirrors the qoder probe.
+            from providers.volcengine_cdp import _profile_dir as v_profile_dir
             self._volc_probe_attempts = 0
-            self._volc_probe_async(LOGIN_PORT)
+            # Seed the status for THIS instance, not for the whole type: a
+            # freshly added second account must not inherit the first one's
+            # "登录成功". The probe below refines it (live session check) --
+            # but only when the seed says NOT logged in: probing a known
+            # logged-in instance right after its login window was
+            # auto-closed (no headless Chrome exists for an unsaved
+            # provider yet) yields a false "no cookie" -> 暂无登录信息.
+            self._set_volc_status(
+                "logged_in" if self._initial_login.get(p["id"]) else "no_login")
+            headless = int(c.get("cdp_port", DEFAULT_PORT))
+            if not self._initial_login.get(p["id"]):
+                self._volc_probe_async(
+                    headless, login_port_for(headless),
+                    v_profile_dir(p["id"]), entry=p,
+                )
             self.apikey_edit.setText("")
         elif ptype == "qoder":
             self.volc_frame.hide()
             self.key_frame.hide()
             self.qoder_frame.show()
             self._qoder_probe_attempts = 0
-            self._qoder_probe_async(int(c.get("cdp_port", 9333)))
+            # Per-instance seed (see volc branch above); skip the re-probe
+            # for instances already known logged in (same false-negative
+            # risk as volc: the login window may have just auto-closed).
+            self._set_qoder_status(
+                "logged_in" if self._initial_login.get(p["id"]) else "no_login")
+            if not self._initial_login.get(p["id"]):
+                self._qoder_probe_async(int(c.get("cdp_port", 9333)), p["id"])
         else:
             self.volc_frame.hide()
             self.key_frame.show()
@@ -1796,11 +2017,18 @@ class SettingsDialog(QDialog):
             self.apikey_edit.setText(c.get("api_key", ""))
 
     def _open_qoder_login(self):
-        """Open a visible browser window for (re)login to qoder.com."""
-        from providers.qoder import open_login_window
+        """Open a visible browser window for (re)login to qoder.com.
 
+        Targets the CURRENTLY EDITED qoder instance (its own port + profile
+        dir), so each account logs in independently."""
+        from providers.qoder import open_login_window, _profile_dir as q_profile_dir
+
+        entry = self._current_provider_entry()
+        if entry is None or entry.get("type") != "qoder":
+            return
+        port = int(entry.get("credentials", {}).get("cdp_port", 9333))
         try:
-            open_login_window()
+            open_login_window(port, profile_dir=q_profile_dir(entry["id"]))
         except Exception as e:
             QMessageBox.warning(self, "提示", f"打开登录窗口失败: {e}")
             return
@@ -1823,14 +2051,14 @@ class SettingsDialog(QDialog):
             f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;"
         )
 
-    def _qoder_probe_async(self, port: int) -> None:
+    def _qoder_probe_async(self, port: int, provider_id: str) -> None:
         """Run a single non-blocking cookie check to determine login state.
 
         Uses Network.getCookies (not fetch()) so we don't open a new tab or
         navigate to qoder.com -- both of those pop the user's login window
         to the foreground on every poll tick.
         """
-        probe = _QoderCookieProbe(port, self)
+        probe = _QoderCookieProbe(port, provider_id, self)
         probe.ok.connect(self._on_qoder_probe_ok)
         probe.fail.connect(self._on_qoder_probe_fail)
         probe.finished.connect(probe.deleteLater)
@@ -1844,22 +2072,36 @@ class SettingsDialog(QDialog):
             self._qoder_poll.stop()
             self._set_qoder_status("timeout")
             return
-        port = self._current_qoder_port()
-        if port is None:
+        entry = self._current_provider_entry()
+        if entry is None or entry.get("type") != "qoder":
             return
-        self._qoder_probe_async(port)
+        port = int(entry.get("credentials", {}).get("cdp_port", 9333))
+        self._qoder_probe_async(port, entry["id"])
 
-    def _on_qoder_probe_ok(self) -> None:
+    def _on_qoder_probe_ok(self, provider_id: str) -> None:
+        # A probe from a provider the user has since stopped editing must be
+        # ignored: its window/login belongs to a different account.
+        if provider_id != self._current_provider_id():
+            return
         self._qoder_poll.stop()
         self._set_qoder_status("logged_in")
+        # Record the login in the dialog's seed state: switching to another
+        # page and back re-seeds the status from _initial_login, which was
+        # snapshotted at dialog open and never saw this login. Without this
+        # the just-confirmed 登录成功 reverts to 暂无登录信息.
+        self._initial_login[provider_id] = True
         # Drop finished probes so they can be GC'd.
-        self._qoder_probes = [p for p in self._qoder_probes if p.isRunning()]
+        self._qoder_probes = [p for p in self._qoder_probes if _thread_alive(p)]
         # Auto-close the visible login window on a background thread (Browser.close
         # blocks up to ~10s). Mirrors Volcengine's UX: as soon as the probe
-        # detects a valid session the browser window closes itself.
+        # detects a valid session the browser window closes itself. The close
+        # must take THIS instance's profile lock (same one fetch() uses) so
+        # it never races a fetch respawning headless on the same profile.
+        pid = self._current_provider_id()
         port = self._current_qoder_port()
-        if port is not None:
-            closer = _QoderCloseBrowser(port, self)
+        if port is not None and pid is not None:
+            from providers.qoder import _profile_dir as q_profile_dir
+            closer = _QoderCloseBrowser(port, q_profile_dir(pid), self)
             closer.finished.connect(closer.deleteLater)
             self._qoder_probes.append(closer)
             closer.start()
@@ -1868,16 +2110,35 @@ class SettingsDialog(QDialog):
         # login_completed (not applied): no config save mid-edit.
         self.login_completed.emit()
 
-    def _on_qoder_probe_fail(self, msg: str) -> None:
-        # Keep status at "waiting" -- the user might still be logging in.
-        # Only the 90 s timeout changes the status.
-        self._qoder_probes = [p for p in self._qoder_probes if p.isRunning()]
+    def _on_qoder_probe_fail(self, provider_id: str, msg: str) -> None:
+        if provider_id != self._current_provider_id():
+            return
+        if not self._qoder_poll.isActive():
+            # Initial status probe (no login poll running): a failure means
+            # THIS instance has no live session -> 暂无登录信息. A fresh
+            # second account must not sit on its sibling's 登录成功.
+            self._set_qoder_status("no_login")
+        # During a login poll keep status at "waiting" -- the user might
+        # still be logging in. Only the 90 s timeout changes the status.
+        self._qoder_probes = [p for p in self._qoder_probes if _thread_alive(p)]
+
+    def _current_provider_entry(self) -> dict | None:
+        """The provider entry currently open in the editor, if any."""
+        if self._editing_index is None:
+            return None
+        if 0 <= self._editing_index < len(_app_config["providers"]):
+            return _app_config["providers"][self._editing_index]
+        return None
+
+    def _current_provider_id(self) -> str | None:
+        entry = self._current_provider_entry()
+        return entry.get("id") if entry else None
 
     def _current_qoder_port(self) -> int | None:
         """Return the cdp_port of the currently edited qoder provider, if any."""
-        for p in _app_config.get("providers", []):
-            if p.get("type") == "qoder":
-                return int(p.get("credentials", {}).get("cdp_port", 9333))
+        entry = self._current_provider_entry()
+        if entry is not None and entry.get("type") == "qoder":
+            return int(entry.get("credentials", {}).get("cdp_port", 9333))
         return None
 
     def _open_volc_login(self):
@@ -1886,16 +2147,27 @@ class SettingsDialog(QDialog):
         Mirrors the Qoder flow: open window, then start a 3 s poll that runs
         the REAL quota-API fetch in the window's console tab (verify_session)
         -- only a 200 with quota data flips the status to logged_in, after
-        which the ball refreshes. open_login_window takes care of closing the
-        headless polling Chrome first (the shared profile dir means Chrome's
-        process singleton would otherwise swallow the new window).
+        which the ball refreshes. Targets the CURRENTLY EDITED volcengine
+        instance (its own port pair + profile dir), so each account logs in
+        independently. open_login_window closes THIS instance's headless
+        polling Chrome first (Chrome's process singleton would otherwise
+        swallow the new window).
         """
-        from providers.volcengine_cdp import open_login_window
+        from providers.volcengine_cdp import (
+            _profile_dir as v_profile_dir,
+            open_login_window,
+        )
 
-        port = LOGIN_PORT
-        _log.info(f"user clicked 打开火山方舟登录窗口; port={port}")
+        entry = self._current_provider_entry()
+        if entry is None or entry.get("type") != "volcengine":
+            return
+        headless = int(entry.get("credentials", {}).get("cdp_port", DEFAULT_PORT))
+        port = login_port_for(headless)
+        profile = v_profile_dir(entry["id"])
+        _log.info(f"user clicked 打开火山方舟登录窗口; port={port} "
+                  f"headless={headless} profile={profile.name}")
         try:
-            open_login_window(port)
+            open_login_window(port, headless_port=headless, profile_dir=profile)
         except Exception as e:
             _log.error(f"open_login_window failed: {e}")
             QMessageBox.warning(self, "提示", f"打开登录窗口失败: {e}")
@@ -1947,10 +2219,13 @@ class SettingsDialog(QDialog):
             f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;"
         )
 
-    def _on_volc_probe_ok(self, snapshot=None) -> None:
+    def _on_volc_probe_ok(self, provider_id: str, snapshot=None) -> None:
         """Login confirmed (quota API returned 200 inside the login
         window) -- stop polling, mark logged_in, and emit login_completed
         so the ball refreshes.
+
+        ``provider_id``: which instance the probe belonged to; a stale probe
+        from a provider the user has stopped editing is ignored.
 
         ``snapshot`` carries the parsed ProviderSnapshot when the probe
         had a provider to call parse_result on; the dialog then pushes it
@@ -1958,18 +2233,24 @@ class SettingsDialog(QDialog):
         means the parse failed or no provider was passed -- the dialog
         falls back to refresh() (which spawns a fresh fetch).
         """
+        if provider_id != self._current_provider_id():
+            return
         _log.info(f"login confirmed after {self._volc_probe_attempts} attempt(s)")
         self._volc_poll.stop()
         self._volc_recheck = False
         self._set_volc_status("logged_in")
-        self._volc_probes = [p for p in self._volc_probes if p.isRunning()]
+        # Same as qoder: keep the just-confirmed login across page switches.
+        self._initial_login[provider_id] = True
+        self._volc_probes = [p for p in self._volc_probes if _thread_alive(p)]
         # Stash the snapshot for _on_login_completed to consume. Do NOT
         # save_config() here -- the login state lives in the Chrome profile,
         # not the config, and the dialog may be mid-edit.
         self._login_snapshot_override = snapshot
         self.login_completed.emit()
 
-    def _on_volc_probe_fail(self, msg: str) -> None:
+    def _on_volc_probe_fail(self, provider_id: str, msg: str) -> None:
+        if provider_id != self._current_provider_id():
+            return
         if msg == "登录窗口已关闭" and not self._volc_recheck:
             # The window vanished mid-poll. Either the user closed it (gave
             # up) or a background fetch closed it BECAUSE the session just
@@ -1983,75 +2264,75 @@ class SettingsDialog(QDialog):
             # Keep status at "waiting" -- the user might still be logging
             # in. Only the 90-attempt timeout changes the status.
             _log.warning(f"probe failed: {msg}")
-        self._volc_probes = [p for p in self._volc_probes if p.isRunning()]
+        if not self._volc_poll.isActive() and not self._volc_recheck:
+            # Initial status probe (no login poll running): a failure means
+            # THIS instance has no live session -> 暂无登录信息. A fresh
+            # second account must not sit on its sibling's 登录成功.
+            self._set_volc_status("no_login")
+        self._volc_probes = [p for p in self._volc_probes if _thread_alive(p)]
 
     def _refresh_login_status_on_open(self):
         """Reconcile status on dialog open with a live CDP probe.
 
-        The status label is seeded from the ball's snapshot state in
-        __init__ (instant). This method only runs the heavier CDP probe
-        when the seed said "not logged in" -- the only case where we
-        genuinely don't know whether the user has a valid session.
+        The status label is seeded per INSTANCE from the ball's snapshot
+        state in __init__ (instant). This method only runs the heavier CDP
+        probe when THAT instance's seed said "not logged in" -- the only
+        case where we genuinely don't know whether it has a valid session.
 
         Skipped entirely when:
         - A poll is already running (the login flow owns the status)
-        - The seed already says logged_in (the ball proves the session
-          is alive; no need to spend 1-3 s re-probing)
-        """
-        if not self._volc_poll.isActive() and \
-                self._seeded_login_state("volcengine", "logged_in", "no_login") == "no_login":
-            has_volc = any(
-                p.get("type") == "volcengine"
-                for p in _app_config.get("providers", [])
-            )
-            if has_volc:
-                self._volc_probe_async(DEFAULT_PORT, require_window=False)
-        if not self._qoder_poll.isActive() and \
-                self._seeded_login_state("qoder", "logged_in", "no_login") == "no_login":
-            qoder_port = self._current_qoder_port()
-            if qoder_port is not None:
-                self._qoder_probe_async(qoder_port)
+        - The instance's seed already says logged_in (the ball proves the
+          session is alive; no need to spend 1-3 s re-probing)
 
-    def _volc_probe_async(self, port: int, require_window: bool = False) -> None:
-        """Run a single non-blocking session check."""
-        # Pass the live provider instance so the probe can parse the
-        # verify_session payload into a snapshot and hand it directly to
-        # the ball (avoids a redundant headless fetch on login success).
-        provider = self._volc_probe_provider(port)
-        probe = _VolcengineLoginCheck(port, provider=provider,
-                                      require_window=require_window, parent=self)
+        Per-instance (not per-type): a second account whose sibling is
+        logged in still gets probed.
+        """
+        if not self._volc_poll.isActive():
+            entry = self._current_provider_entry()
+            if entry is not None and entry.get("type") == "volcengine" \
+                    and not self._initial_login.get(entry["id"]):
+                from providers.volcengine_cdp import _profile_dir as v_profile_dir
+                headless = int(entry.get("credentials", {}).get("cdp_port", DEFAULT_PORT))
+                self._volc_probe_async(
+                    headless, login_port_for(headless),
+                    v_profile_dir(entry["id"]), entry=entry,
+                )
+        if not self._qoder_poll.isActive():
+            entry = self._current_provider_entry()
+            if entry is not None and entry.get("type") == "qoder" \
+                    and not self._initial_login.get(entry["id"]):
+                qoder_port = int(entry.get("credentials", {}).get("cdp_port", 9333))
+                self._qoder_probe_async(qoder_port, entry["id"])
+
+    def _volc_probe_async(self, headless_port: int, login_port: int,
+                          profile_dir, require_window: bool = False,
+                          entry: dict | None = None) -> None:
+        """Run a single non-blocking session check for one volcengine instance.
+
+        The probe runs against the instance's own login window (its headless
+        Chrome falls back for the no-window case). Pass the live provider so
+        the probe can parse verify_session's payload into a snapshot and hand
+        it straight to the ball (avoids a redundant headless fetch on login).
+        """
+        entry = entry if entry is not None else self._current_provider_entry()
+        provider = None
+        provider_id = None
+        if entry is not None and entry.get("type") == "volcengine":
+            provider_id = entry["id"]
+            try:
+                provider = build_provider(entry)
+            except Exception:
+                provider = None
+        probe = _VolcengineLoginCheck(
+            headless_port, login_port, profile_dir,
+            provider=provider, require_window=require_window,
+            provider_id=provider_id, parent=self,
+        )
         probe.ok.connect(self._on_volc_probe_ok)
         probe.fail.connect(self._on_volc_probe_fail)
         probe.finished.connect(probe.deleteLater)
         self._volc_probes.append(probe)
         probe.start()
-
-    def _volc_probe_provider(self, port: int):
-        """Return the VolcengineProvider for a given CDP port, if any.
-
-        The probe needs a live provider (not just the port) to call
-        parse_result. Match by credentials.cdp_port first, then fall back
-        to any volcengine provider (the user typically only has one).
-        """
-        for entry in _app_config.get("providers", []):
-            if entry.get("type") != "volcengine":
-                continue
-            creds = entry.get("credentials", {})
-            if int(creds.get("cdp_port", DEFAULT_PORT)) == port:
-                try:
-                    return build_provider(entry)
-                except Exception:
-                    return None
-        # Fallback: first volcengine provider we can build (probe still
-        # works without a provider -- it just emits ok(None) and the
-        # dialog falls back to the refresh path).
-        for entry in _app_config.get("providers", []):
-            if entry.get("type") == "volcengine":
-                try:
-                    return build_provider(entry)
-                except Exception:
-                    return None
-        return None
 
     def _poll_volc_login(self) -> None:
         """Timer tick: launch a probe, stop polling on success or timeout."""
@@ -2061,6 +2342,15 @@ class SettingsDialog(QDialog):
             self._volc_poll.stop()
             self._set_volc_status("timeout")
             return
+        entry = self._current_provider_entry()
+        if entry is None or entry.get("type") != "volcengine":
+            _log.warning(f"poll: edited provider is not volcengine "
+                         f"(attempts={self._volc_probe_attempts})")
+            return
+        from providers.volcengine_cdp import _profile_dir as v_profile_dir
+        headless = int(entry.get("credentials", {}).get("cdp_port", DEFAULT_PORT))
+        login_port = login_port_for(headless)
+        profile = v_profile_dir(entry["id"])
         if self._volc_recheck:
             # Login window vanished mid-poll: verify via the headless
             # Chrome. A background fetch that closed the window on a valid
@@ -2073,28 +2363,34 @@ class SettingsDialog(QDialog):
                 self._volc_recheck = False
                 self._set_volc_status("no_login")
                 return
-            self._volc_probe_async(DEFAULT_PORT, require_window=False)
-            return
-        port = self._current_volc_port()
-        if port is None:
-            _log.warning(f"poll: no volc provider port found "
-                         f"(attempts={self._volc_probe_attempts})")
+            self._volc_probe_async(headless, login_port, profile,
+                                   require_window=False, entry=entry)
             return
         if self._volc_probe_attempts == 1 or self._volc_probe_attempts % 15 == 0:
-            _log.info(f"poll attempt {self._volc_probe_attempts}/90 on port {port}")
-        self._volc_probe_async(port, require_window=True)
+            _log.info(f"poll attempt {self._volc_probe_attempts}/90 on port {login_port}")
+        self._volc_probe_async(headless, login_port, profile,
+                               require_window=True, entry=entry)
 
-    def _current_volc_port(self) -> int:
-        """Port of the visible login window (where the login poll runs the
-        real quota-API check). Provider.fetch() uses DEFAULT_PORT for its
-        headless Chrome."""
-        return LOGIN_PORT
+    def _current_volc_port(self) -> int | None:
+        """Login-window port of the currently edited volcengine provider, if any."""
+        entry = self._current_provider_entry()
+        if entry is not None and entry.get("type") == "volcengine":
+            headless = int(entry.get("credentials", {}).get("cdp_port", DEFAULT_PORT))
+            return login_port_for(headless)
+        return None
 
     def _add_provider(self):
         ptype = self.type_combo.currentData()
         import time as _t
         new_id = f"{ptype}_{int(_t.time() * 1000) % 100000}"
         entry = {"id": new_id, "type": ptype, "label": "", "credentials": {}}
+        # CDP-based providers each need their own port (volcengine a pair
+        # for headless + login window): auto-allocate one no other provider
+        # claims, so a second account of the same type works immediately.
+        if ptype in ("qoder", "volcengine"):
+            entry["credentials"]["cdp_port"] = _allocate_cdp_port(
+                _app_config["providers"], ptype,
+            )
         _app_config["providers"].append(entry)
         self._reload_list()
         # _reload_list ends with setCurrentRow(0), which fires
@@ -2249,6 +2545,15 @@ class SettingsDialog(QDialog):
             return True
         p = _app_config["providers"][self._editing_index]
         ptype = p.get("type", "")
+        # CDP ports are global: two providers on the same port fight for the
+        # debug endpoint. Reject a manual cdp_port collision (e.g. edited in
+        # config.json) instead of letting both fetch loops break at runtime.
+        if ptype in ("qoder", "volcengine"):
+            conflict = _cdp_port_conflict(_app_config["providers"],
+                                          self._editing_index)
+            if conflict:
+                QMessageBox.warning(self, "提示", conflict)
+                return False
         if ptype == "volcengine":
             # Login-based: no required user-edited fields. If credentials
             # are missing we let save proceed; the next fetch() will surface
@@ -2263,6 +2568,39 @@ class SettingsDialog(QDialog):
                 return False
         # Qoder: no required fields (browser-login based).
         return True
+
+    def _teardown_async_threads(self):
+        """Stop every probe/closer thread the dialog owns before it dies.
+
+        All probe and auto-close threads are children of the dialog, and
+        destroying a RUNNING QThread aborts the process (native crash, no
+        Python traceback) -- e.g. the user X-closes the dialog mid-login,
+        or clicks 保存 right as the auto-close thread is killing the login
+        window. Called from done() so accept / reject / X all funnel here:
+        stop the poll timers, wait briefly for in-flight threads, and park
+        anything still running in _ORPHAN_THREADS to finish on its own.
+        """
+        self._qoder_poll.stop()
+        self._volc_poll.stop()
+        self._volc_recheck = False
+        for t in list(self._qoder_probes) + list(self._volc_probes):
+            if not _thread_alive(t):
+                continue
+            if not t.wait(3000):
+                # Still running (e.g. Browser.close blocking): keep it alive
+                # past the dialog. finished->deleteLater frees the C++ side;
+                # the wrapper stays referenced in _ORPHAN_THREADS.
+                _ORPHAN_THREADS.append(t)
+                try:
+                    t.finished.connect(t.deleteLater)
+                except RuntimeError:
+                    pass
+        self._qoder_probes.clear()
+        self._volc_probes.clear()
+
+    def done(self, result: int) -> None:
+        self._teardown_async_threads()
+        super().done(result)
 
     def accept(self):
         """Save settings AND close the dialog."""
@@ -2353,7 +2691,9 @@ class MonitorApp:
         global _app_config
         _app_config = load_config()
         save_config(_app_config)  # persist migrated form
-        self.app = QApplication(sys.argv)
+        # Reuse an existing QApplication when present (tests create one); in
+        # production there is none at this point.
+        self.app = QApplication.instance() or QApplication(sys.argv)
         self.app.setWindowIcon(QIcon(str(_resource_dir() / "image" / "cpw_icon.ico")))
         self.app.setQuitOnLastWindowClosed(False)
 
@@ -2394,6 +2734,7 @@ class MonitorApp:
         self.timer.start(_app_config.get("poll_interval_sec", 10) * 1000)
 
         self.ball.show()
+        self.ball.assert_topmost()
         screen = self.app.primaryScreen().geometry()
         self.ball.move(screen.width() - BALL_SIZE - 30, screen.height() - BALL_SIZE - 80)
         self.refresh()
@@ -2494,6 +2835,11 @@ class MonitorApp:
         _app_config["primary"] = pid
         save_config(_app_config)
         self._update_tray_menu()
+        # Re-render from the cached snapshots right away: they are at most
+        # one poll interval old, and waiting for a full fetch cycle means
+        # waiting out the slowest CDP provider (often several seconds)
+        # before the ball reacts to the click at all.
+        self._apply_snapshots({})
         self.refresh()
 
     def _on_level_cycled(self):
@@ -2640,6 +2986,10 @@ class MonitorApp:
         # Ensure ball/card use the latest theme before rendering.
         self.ball.refresh_theme()
         self.card.refresh_theme()
+        # Self-heal the ball's topmost placement: virtual-desktop switches can
+        # drop it below ordinary windows (style bit set, z-order lost) without
+        # any error anywhere. Re-asserting here rides the existing poll tick.
+        self.ball.assert_topmost()
         # Provider fetches (CDP-based ones especially) can block for tens of
         # seconds -- they run in a background thread and hand their snapshots
         # back via _apply_snapshots. If the previous cycle is still in flight,
@@ -2748,28 +3098,35 @@ class MonitorApp:
 
         from providers.volcengine_cdp import (
             VolcengineCdp,
+            _legacy_profile_dir as v_legacy_dir,
+            _profile_dir as v_profile_dir,
             close_browser,
+            login_port_for,
             DEFAULT_PORT as VDFLT,
         )
-        from providers.qoder import QoderCdp
+        from providers.qoder import (
+            QoderCdp,
+            _legacy_profile_dir as q_legacy_dir,
+            _profile_dir as q_profile_dir,
+        )
 
-        # Build (port, cdp) list. Volcengine: DEFAULT_PORT (headless polling
-        # Chrome) plus LOGIN_PORT (visible login window) -- but LOGIN_PORT
-        # may have been overridden by credentials.cdp_port, and the LOGIN_PORT
-        # login window is actually opened on the user-configured port when
-        # credentials.cdp_port is set. So volcengine always has at most one
-        # port in play; we read it from credentials.
-        # Qoder: single port from credentials.
+        # Build (port, cdp) list for EVERY configured instance. Volcengine
+        # owns a port pair per instance (headless + its login window); qoder
+        # owns one port. Each CDP client carries the instance's own profile
+        # dir so closing releases that dir (and its orphan scan entry).
         targets: list[tuple[int, object]] = []
         for p in _app_config.get("providers", []):
             ptype = p.get("type", "")
             creds = p.get("credentials", {})
             if ptype == "volcengine":
                 port = int(creds.get("cdp_port", VDFLT))
-                targets.append((port, VolcengineCdp(port)))
+                prof = v_profile_dir(p["id"])
+                targets.append((port, VolcengineCdp(port, profile_dir=prof)))
+                targets.append((login_port_for(port),
+                                VolcengineCdp(login_port_for(port), profile_dir=prof)))
             elif ptype == "qoder":
                 port = int(creds.get("cdp_port", 9333))
-                targets.append((port, QoderCdp(port)))
+                targets.append((port, QoderCdp(port, profile_dir=q_profile_dir(p["id"]))))
 
         for port, cdp in targets:
             try:
@@ -2801,15 +3158,18 @@ class MonitorApp:
         except ImportError:
             return
         config_dir = _config_dir()
-        # Profile dirs we consider "ours" -- canonical defaults plus any
-        # custom paths from providers that might still have a live Chrome.
+        # Profile dirs we consider "ours" -- every configured instance's dir
+        # plus the two legacy canonical defaults (a provider removed
+        # mid-session, or a migration that fell back to the legacy dir).
         our_profiles: set[str] = set()
-        # Always include the two canonical defaults; open_login_window uses
-        # them regardless of credentials.cdp_port.
-        from providers.volcengine_cdp import _profile_dir as _vdir
-        from providers.qoder import _profile_dir as _qdir
-        our_profiles.add(str(_vdir()))
-        our_profiles.add(str(_qdir()))
+        for p in _app_config.get("providers", []):
+            ptype = p.get("type", "")
+            if ptype == "volcengine":
+                our_profiles.add(str(v_profile_dir(p["id"])))
+            elif ptype == "qoder":
+                our_profiles.add(str(q_profile_dir(p["id"])))
+        our_profiles.add(str(v_legacy_dir()))
+        our_profiles.add(str(q_legacy_dir()))
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
                 if (proc.info.get("name") or "").lower() != "chrome.exe":

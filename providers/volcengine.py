@@ -13,15 +13,17 @@ window opened by the settings dialog.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from .base import ProviderBase, ProviderSnapshot, QuotaLevel, register_provider
 from .volcengine_cdp import (
     DEFAULT_PORT,
-    LOGIN_PORT,
     LoginWindowOpen,
     ProfileBusy,
     VolcengineCdp,
+    _profile_dir,
     close_browser,
+    login_port_for,
     profile_op,
     session_is_valid,
 )
@@ -52,10 +54,15 @@ class VolcengineProvider(ProviderBase):
     type_name = "volcengine"
 
     def fetch(self) -> ProviderSnapshot:
-        port = int(self.credentials.get("cdp_port", DEFAULT_PORT))
-        _log.info(f"fetch start: port={port}")
+        headless_port = int(self.credentials.get("cdp_port", DEFAULT_PORT))
+        login_port = login_port_for(headless_port)
+        # This instance's own profile dir -- multiple accounts of the same
+        # type must never share a Chrome user-data-dir (separate logins).
+        profile = _profile_dir(self.provider_id)
+        _log.info(f"fetch start: port={headless_port} "
+                  f"login_port={login_port} profile={profile.name}")
         try:
-            return self._fetch_locked(port)
+            return self._fetch_locked(headless_port, login_port, profile)
         except ProfileBusy as e:
             # open_login_window (button click) or another profile operation
             # is mid-flight; spawning headless now would race it for the
@@ -113,21 +120,22 @@ class VolcengineProvider(ProviderBase):
             levels=levels,
         )
 
-    def _fetch_locked(self, port: int) -> ProviderSnapshot:
+    def _fetch_locked(self, port: int, login_port: int,
+                      profile: Path) -> ProviderSnapshot:
         # The whole close-window / spawn-headless / fetch sequence must be
         # atomic with respect to open_login_window(): Chrome's process
         # singleton means overlapping spawn sequences kill one of the two
         # Chromes (debug port never opens -> 15 s timeout -> red ball).
-        with profile_op():
-            # The visible login window (LOGIN_PORT) holds the profile's
-            # singleton lock: spawning headless Chrome on the same
-            # user-data-dir while it runs would forward to the existing
+        with profile_op(profile_dir=profile):
+            # The visible login window (on this instance's login port) holds
+            # the profile's singleton lock: spawning headless Chrome on the
+            # same user-data-dir while it runs would forward to the existing
             # process and time out after 10s. We only close it when the
             # session is REALLY valid (verify_session does a live API
             # call) -- stale cookies linger in the profile after expiry,
             # and closing the window on them would trap the user out of
             # re-logging-in.
-            login_cdp = VolcengineCdp(LOGIN_PORT)
+            login_cdp = VolcengineCdp(login_port, profile)
             if login_cdp.is_alive(timeout=0.5):
                 res = login_cdp.verify_session()
                 if session_is_valid(res):
@@ -142,7 +150,7 @@ class VolcengineProvider(ProviderBase):
                     _log.info(f"login window open, session not valid yet "
                               f"(status={res and res.get('status')}); skipping cycle")
                     raise LoginWindowOpen("火山方舟登录窗口打开中")
-            cdp = VolcengineCdp(port)
+            cdp = VolcengineCdp(port, profile)
             # Headless Chrome on the same profile as the visible login
             # window: the session cookie persists across visible /
             # headless mode.

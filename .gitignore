@@ -3,7 +3,7 @@ config.json
 config.json.bak
 *.bak
 state.json
-qoder_profile/
+qoder_profile*/
 volcengine_profile/
 
 # python
@@ -13,6 +13,7 @@ __pycache__/
 .venv/
 venv/
 env/
+tests/
 
 # build artifacts
 build/

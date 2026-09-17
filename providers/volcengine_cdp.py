@@ -83,23 +83,48 @@ class ProfileBusy(RuntimeError):
 # that flashes and dies). Every start/stop sequence on this profile must
 # hold this lock.
 _PROFILE_LOCK = threading.Lock()
+# Per-instance locks keyed by profile dir: multi-account means multiple
+# independent Chrome profiles, and one account's fetch must not serialize
+# against another's. profile_op(profile_dir=None) still uses the single
+# legacy lock so callers without a provider identity serialize correctly.
+_PROFILE_LOCKS: dict[str, threading.Lock] = {}
+_PROFILE_LOCKS_GUARD = threading.Lock()
+_MIGRATE_LOCK = threading.Lock()
+_PROFILE_NAME_LEGACY = "volcengine_profile"
+
+
+def _lock_for(profile_dir: Path | None) -> threading.Lock:
+    if profile_dir is None:
+        return _PROFILE_LOCK
+    key = str(profile_dir)
+    with _PROFILE_LOCKS_GUARD:
+        lock = _PROFILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PROFILE_LOCKS[key] = lock
+        return lock
 
 
 @contextmanager
-def profile_op(timeout: float = 0.0):
-    """Serialize Chrome start/stop sequences on the shared profile dir.
+def profile_op(profile_dir: Path | None = None, timeout: float = 0.0):
+    """Serialize Chrome start/stop sequences on ONE volcengine profile dir.
+
+    ``profile_dir=None`` (default) holds the legacy single lock, so callers
+    that don't know their profile (settings probes, tests) still serialize
+    against everything.
 
     ``timeout=0`` (default) never blocks: contention raises ProfileBusy
     immediately, which fetch() maps to a skipped cycle. Callers that act
     on a user click (open_login_window) may pass a small timeout so a
     brief in-flight fetch doesn't fail the click outright.
     """
-    if not _PROFILE_LOCK.acquire(timeout=timeout):
+    lock = _lock_for(profile_dir)
+    if not lock.acquire(timeout=timeout):
         raise ProfileBusy("浏览器配置正被其他操作使用，请稍后重试")
     try:
         yield
     finally:
-        _PROFILE_LOCK.release()
+        lock.release()
 
 
 def session_is_valid(res) -> bool:
@@ -215,12 +240,62 @@ _CHROME_CANDIDATES = [
 ]
 
 
-def _profile_dir() -> Path:
-    """Chrome user-data-dir lives next to config so the profile survives
-    across runs and the encrypted cookies stay tied to this install."""
+def _config_dir() -> Path:
+    """Writable data dir (config.json/state.json live here)."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "volcengine_profile"
-    return Path(__file__).resolve().parent.parent / "volcengine_profile"
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _legacy_profile_dir() -> Path:
+    """The pre-multi-account fixed profile dir. VolcengineCdp instances
+    built without a provider identity (settings probes / app-quit cleanup)
+    resolve here; a real provider's fetch/login migrates it to its own
+    instance dir on first use (see _profile_dir)."""
+    return _config_dir() / _PROFILE_NAME_LEGACY
+
+
+def _profile_dir(provider_id: str) -> Path:
+    """Chrome user-data-dir for ONE provider instance: volcengine_profile_<id>.
+
+    Per-instance dirs let multiple volcengine accounts (same provider type)
+    live side by side with independent logins. The pre-multi-account single
+    `volcengine_profile` dir is migrated (renamed) to the first instance
+    dir that asks for it, so existing users keep their session cookie with
+    no manual step. Rename is an O(1) metadata op on NTFS; if it fails (an
+    orphan Chrome or antivirus holds the dir) the caller falls back to the
+    legacy dir for this session and the next run retries.
+    """
+    d = _config_dir()
+    target = d / f"volcengine_profile_{provider_id}"
+    if target.exists():
+        return target
+    legacy = _legacy_profile_dir()
+    if legacy.exists():
+        with _MIGRATE_LOCK:
+            # A background fetch and a settings probe may race the first
+            # migration; re-check under the lock.
+            if not target.exists() and legacy.exists():
+                try:
+                    legacy.rename(target)
+                    return target
+                except OSError:
+                    _log.warning("volcengine profile migration failed; "
+                                 "using legacy dir for this session")
+            if legacy.exists():
+                return legacy
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def login_port_for(headless_port: int) -> int:
+    """Visible-login-window port for an instance whose headless polling
+    Chrome runs on ``headless_port``.
+
+    Volcengine keeps the two ports apart (see LOGIN_PORT docstring); they
+    are paired as (P, P+1) so each account owns both and multi-account
+    instances never collide. The legacy default pair is (9334, 9335)."""
+    return headless_port + 1
 
 
 def _find_browser() -> str | None:
@@ -239,9 +314,16 @@ def _find_browser() -> str | None:
 class VolcengineCdp:
     """Minimal CDP client: one page target + Runtime.evaluate + getCookies."""
 
-    def __init__(self, port: int = DEFAULT_PORT):
+    def __init__(self, port: int = DEFAULT_PORT,
+                 profile_dir: Path | None = None):
         self.port = port
         self.base = f"http://127.0.0.1:{port}"
+        # The Chrome user-data-dir this instance owns. Callers with a
+        # provider identity pass their instance dir; the default is the
+        # legacy fixed dir (settings probes / cleanup).
+        self._profile_dir = (
+            profile_dir if profile_dir is not None else _legacy_profile_dir()
+        )
 
     def is_alive(self, timeout: float = 2) -> bool:
         """Whether a Chrome answers on this debug port.
@@ -339,11 +421,11 @@ class VolcengineCdp:
         exe = _find_browser()
         if not exe:
             raise RuntimeError("未找到 Chrome/Edge，请安装 Chrome 后重试")
-        _profile_dir().mkdir(parents=True, exist_ok=True)
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
         args = [
             exe,
             f"--remote-debugging-port={self.port}",
-            f"--user-data-dir={_profile_dir()}",
+            f"--user-data-dir={self._profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
         ]
@@ -488,37 +570,50 @@ class VolcengineCdp:
         return None
 
 
-def open_login_window(port: int = LOGIN_PORT) -> None:
+def open_login_window(port: int = LOGIN_PORT,
+                      headless_port: int | None = None,
+                      profile_dir: Path | None = None) -> None:
     """Open a visible Chrome on console.volcengine.com for (re)login.
 
-    Uses LOGIN_PORT (separate from DEFAULT_PORT) so the headless polling
-    Chrome (managed by VolcengineCdp on DEFAULT_PORT) can never accidentally
-    serve eval_fetch() against this window -- otherwise every 10-second poll
-    would create a new tab on the user's visible browser and steal focus.
+    Uses a port separate from the headless polling Chrome's so the headless
+    instance can never accidentally serve eval_fetch() against this window
+    -- otherwise every 10-second poll would create a new tab on the user's
+    visible browser and steal focus.
+
+    ``headless_port``: this instance's headless polling port, closed first
+    so the login window wins the shared profile dir's Chrome singleton.
+    Defaults to the legacy pairing (DEFAULT_PORT when opening LOGIN_PORT).
+    ``profile_dir``: the provider instance's own user-data-dir. None -> the
+    legacy fixed dir (callers without a provider identity).
 
     The session cookie written by the login persists in the dedicated
     profile (shared with the headless Chrome) for fetches.
 
-    CRITICAL: the profile dir is shared with the headless polling Chrome on
-    DEFAULT_PORT. Chrome's process singleton means a second Chrome started
-    with the same user-data-dir just forwards its command line to the
-    running instance and exits -- the visible window would never appear and
-    the debug port would never open (this is exactly the "browser flashes
-    and closes" failure). So the headless instance MUST be closed first.
-    Browser.close flushes cookies to disk before exiting, so nothing is
-    lost by closing it.
+    CRITICAL: the profile dir is shared with the headless polling Chrome.
+    Chrome's process singleton means a second Chrome started with the same
+    user-data-dir just forwards its command line to the running instance
+    and exits -- the visible window would never appear and the debug port
+    would never open (this is exactly the "browser flashes and closes"
+    failure). So the headless instance MUST be closed first. Browser.close
+    flushes cookies to disk before exiting, so nothing is lost by closing
+    it.
+
+    Holds the profile lock across close+spawn: a concurrent fetch()
+    spawning headless Chrome in the same instant would race the login
+    window for the singleton lock and one of the two would die. Brief
+    blocking is fine here (this runs on a user click).
     """
-    cdp = VolcengineCdp(port)
+    cdp = VolcengineCdp(port, profile_dir)
     exe = _find_browser()
     if not exe:
         raise RuntimeError("未找到 Chrome/Edge")
-    # Hold the profile lock across close+spawn: a concurrent fetch() spawning
-    # headless Chrome in the same instant would race the login window for
-    # the singleton lock and one of the two would die. Brief blocking is
-    # fine here (this runs on a user click; a fetch cycle takes a few s).
-    with profile_op(timeout=5.0):
-        if port != DEFAULT_PORT:
-            headless = VolcengineCdp(DEFAULT_PORT)
+    # Legacy pairing: opening the default LOGIN_PORT means the headless
+    # helper lives on DEFAULT_PORT. Instances pass both explicitly.
+    if headless_port is None:
+        headless_port = DEFAULT_PORT if port != DEFAULT_PORT else None
+    with profile_op(profile_dir=cdp._profile_dir, timeout=5.0):
+        if headless_port is not None and headless_port != port:
+            headless = VolcengineCdp(headless_port, cdp._profile_dir)
             if headless.is_alive(timeout=0.5):
                 _log.info("closing headless polling Chrome to free the profile lock")
                 if not close_browser(headless):
@@ -529,13 +624,13 @@ def open_login_window(port: int = LOGIN_PORT) -> None:
             _log.info(f"closing existing Chrome on port {port} before relaunch")
             if not close_browser(cdp):
                 raise RuntimeError(f"端口 {port} 上的浏览器未能关闭，请稍后重试")
-        _profile_dir().mkdir(parents=True, exist_ok=True)
+        cdp._profile_dir.mkdir(parents=True, exist_ok=True)
         _log.info(f"opening login window on port {port} -> {CODING_PLAN_URL}")
         subprocess.Popen(
             [
                 exe,
                 f"--remote-debugging-port={port}",
-                f"--user-data-dir={_profile_dir()}",
+                f"--user-data-dir={cdp._profile_dir}",
                 "--no-first-run",
                 "--no-default-browser-check",
                 CODING_PLAN_URL,

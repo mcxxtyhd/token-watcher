@@ -24,19 +24,79 @@ Endpoints:
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import requests
 
 from .base import ProviderBase, ProviderSnapshot, QuotaLevel, register_provider
+from .volcengine_cdp import LoginWindowOpen, ProfileBusy
+
+_log = logging.getLogger("qoder")
 
 V2_API = "https://qoder.com/api/v2/me/usages/big_model_credits"
 V1_API = "https://qoder.com/api/v1/me/organization-shared-usages/big_model_credits"
 
 DEFAULT_PORT = 9333
+
+# Chrome's process singleton: only ONE Chrome at a time may run on the
+# shared qoder_profile user-data-dir. fetch() (background thread),
+# open_login_window() (UI thread, button click) and the settings dialog's
+# auto-close thread can all try to spawn/close Chrome concurrently. Without
+# serialization, two overlapping start/stop sequences race for the
+# singleton: whichever Chrome starts second just forwards its command line
+# to the first and exits, so its debug port never opens -- the "browser
+# flashes and dies" failure. Every start/stop sequence on this profile
+# holds this lock (own lock: the qoder profile is independent of the
+# volcengine profile, which has its own in volcengine_cdp).
+_PROFILE_LOCK = threading.Lock()
+# Per-instance locks keyed by profile dir: multi-account means multiple
+# independent Chrome profiles, and one account's fetch must not serialize
+# against another's. profile_op(profile_dir=None) still uses the single
+# legacy lock so callers without a provider identity serialize correctly.
+_PROFILE_LOCKS: dict[str, threading.Lock] = {}
+_PROFILE_LOCKS_GUARD = threading.Lock()
+_MIGRATE_LOCK = threading.Lock()
+_PROFILE_NAME_LEGACY = "qoder_profile"
+
+
+def _lock_for(profile_dir: Path | None) -> threading.Lock:
+    if profile_dir is None:
+        return _PROFILE_LOCK
+    key = str(profile_dir)
+    with _PROFILE_LOCKS_GUARD:
+        lock = _PROFILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PROFILE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def profile_op(profile_dir: Path | None = None, timeout: float = 0.0):
+    """Serialize Chrome start/stop sequences on ONE qoder profile dir.
+
+    ``profile_dir=None`` (default) holds the legacy single lock, so callers
+    that don't know their profile (settings auto-close thread, tests) still
+    serialize against everything.
+
+    ``timeout=0`` (default) never blocks: contention raises ProfileBusy
+    immediately, which fetch() maps to a skipped cycle. Callers that act
+    on a user click (open_login_window) may pass a small timeout so a
+    brief in-flight fetch doesn't fail the click outright.
+    """
+    lock = _lock_for(profile_dir)
+    if not lock.acquire(timeout=timeout):
+        raise ProfileBusy("浏览器配置正被其他操作使用，请稍后重试")
+    try:
+        yield
+    finally:
+        lock.release()
 
 # JS executed via CDP: wait until the tab has landed on qoder.com (target
 # creation is racy), then fetch both endpoints and return status+body.
@@ -94,9 +154,15 @@ def _find_browser() -> str | None:
 class QoderCdp:
     """Minimal CDP client: one page target + Runtime.evaluate."""
 
-    def __init__(self, port: int):
+    def __init__(self, port: int, profile_dir: Path | None = None):
         self.port = port
         self.base = f"http://127.0.0.1:{port}"
+        # The Chrome user-data-dir this instance owns. Callers with a
+        # provider identity pass their instance dir; the default is the
+        # legacy fixed dir (settings probe / auto-close / cleanup).
+        self._profile_dir = (
+            profile_dir if profile_dir is not None else _legacy_profile_dir()
+        )
 
     def is_alive(self, timeout: float = 2) -> bool:
         # ``timeout`` param keeps the signature compatible with
@@ -108,6 +174,22 @@ class QoderCdp:
             return r.status_code == 200
         except requests.RequestException:
             return False
+
+    def is_headless(self) -> bool:
+        """Whether the Chrome on this port is our headless helper (vs the
+        user's VISIBLE login window).
+
+        --headless=new identifies as HeadlessChrome / HeadlessEdg in the
+        /json/version User-Agent. Unknown (request failed / odd UA) -> False,
+        the conservative answer: the caller then treats the browser as the
+        user's window and never kills it.
+        """
+        try:
+            v = requests.get(f"{self.base}/json/version", timeout=3).json()
+        except (requests.RequestException, ValueError):
+            return False
+        ua = v.get("User-Agent") or ""
+        return "HeadlessChrome" in ua or "HeadlessEdg" in ua
 
     def has_session_cookie(self) -> bool:
         """Non-intrusive login check: ask the existing browser (no new tab,
@@ -165,7 +247,7 @@ class QoderCdp:
         args = [
             exe,
             f"--remote-debugging-port={self.port}",
-            f"--user-data-dir={_profile_dir()}",
+            f"--user-data-dir={self._profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
         ]
@@ -211,7 +293,12 @@ class QoderCdp:
             with connect(ws_url, open_timeout=10, close_timeout=5) as ws:
                 self._send(ws, 1, "Runtime.enable")
                 self._send(ws, 2, "Page.enable")
-                self._send(ws, 3, "Page.navigate", url="https://qoder.com/")
+                # Navigate straight to the settled locale URL. The SPA does a
+                # client-side redirect / -> /zh, and evaluating during that
+                # redirect kills the promise with "Inspected target navigated
+                # or closed" (reproduced on the second account). Landing on
+                # /zh skips that hop entirely.
+                self._send(ws, 3, "Page.navigate", url="https://qoder.com/zh")
                 msg_id = 4
                 deadline = time.time() + 30
                 ready = False
@@ -230,29 +317,52 @@ class QoderCdp:
                         msg_id += 1
                 if not ready:
                     raise RuntimeError("qoder.com 页面加载超时")
-                msg_id += 1
-                self._send(
-                    ws,
-                    msg_id,
-                    "Runtime.evaluate",
-                    expression=_EVAL_FETCH,
-                    awaitPromise=True,
-                    returnByValue=True,
-                )
-                # Skip replies until our evaluate id comes back.
-                deadline = time.time() + 40
-                while time.time() < deadline:
-                    msg = json.loads(ws.recv(timeout=40))
-                    if msg.get("id") == msg_id:
+                # Run the fetch promise, retrying across a mid-eval SPA
+                # navigation (the page can still reload once after settling).
+                # A navigation-destroyed context is transient; the page is
+                # stable moments later and the retry lands. Without this, a
+                # redirect race turns into a permanent red ball.
+                for attempt in range(3):
+                    msg_id += 1
+                    self._send(
+                        ws, msg_id, "Runtime.evaluate",
+                        expression=_EVAL_FETCH,
+                        awaitPromise=True,
+                        returnByValue=True,
+                    )
+                    deadline = time.time() + 40
+                    while time.time() < deadline:
+                        msg = json.loads(ws.recv(timeout=40))
+                        if msg.get("id") != msg_id:
+                            continue
                         result = msg.get("result", {}).get("result", {})
                         if result.get("type") == "object" and "value" in result:
                             return result["value"]
-                        raise RuntimeError(f"CDP 返回异常: {msg.get('result') or msg.get('error')}")
+                        err = msg.get("error") or {}
+                        if ("navigated or closed" in str(err.get("message", ""))
+                                and attempt < 2):
+                            _log.info("eval raced a page navigation; retrying")
+                            time.sleep(1.0)  # let the SPA settle
+                            break
+                        raise RuntimeError(f"CDP 返回异常: {err or msg.get('result')}")
+                    else:
+                        # No reply within the deadline: stop retrying.
+                        break
         finally:
-            try:
-                requests.get(f"{self.base}/json/close/{target_id}", timeout=5)
-            except requests.RequestException:
-                pass
+            # Closing mid-navigation can fail silently and leave a zombie tab
+            # that piles up across cycles; retry until it is actually gone.
+            for _ in range(3):
+                try:
+                    requests.get(f"{self.base}/json/close/{target_id}", timeout=5)
+                except requests.RequestException:
+                    pass
+                time.sleep(0.3)
+                try:
+                    tabs = requests.get(f"{self.base}/json/list", timeout=3).json()
+                except requests.RequestException:
+                    break
+                if not any(t.get("id") == target_id for t in tabs):
+                    break
         raise RuntimeError("CDP 求值超时")
 
     @staticmethod
@@ -277,44 +387,100 @@ class QoderCdp:
         return None
 
 
-def _profile_dir() -> Path:
-    d = _config_dir() / "qoder_profile"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def _legacy_profile_dir() -> Path:
+    """The pre-multi-account fixed profile dir. QoderCdp instances built
+    without a provider identity (settings probe / auto-close / app-quit
+    cleanup) resolve here; a real provider's fetch/login migrates it to
+    its own instance dir on first use (see _profile_dir)."""
+    return _config_dir() / _PROFILE_NAME_LEGACY
 
 
-def open_login_window(port: int = DEFAULT_PORT) -> None:
+def _profile_dir(provider_id: str) -> Path:
+    """Chrome user-data-dir for ONE provider instance: qoder_profile_<id>.
+
+    Per-instance dirs let multiple Qoder accounts (same provider type) live
+    side by side with independent logins. The pre-multi-account single
+    `qoder_profile` dir is migrated (renamed) to the first instance dir
+    that asks for it, so existing users keep their session cookie with no
+    manual step. Rename is an O(1) metadata op on NTFS; if it fails (an
+    orphan Chrome or antivirus holds the dir) the caller falls back to the
+    legacy dir for this session and the next run retries.
+    """
+    d = _config_dir()
+    target = d / f"qoder_profile_{provider_id}"
+    if target.exists():
+        return target
+    legacy = _legacy_profile_dir()
+    if legacy.exists():
+        with _MIGRATE_LOCK:
+            # A background fetch and a settings probe may race the first
+            # migration; re-check under the lock.
+            if not target.exists() and legacy.exists():
+                try:
+                    legacy.rename(target)
+                    return target
+                except OSError:
+                    _log.warning("qoder profile migration failed; "
+                                 "using legacy dir for this session")
+            # Migration failed or another thread finished it: prefer the
+            # legacy dir when it still exists (it holds this install's
+            # login), otherwise fall through to a fresh instance dir.
+            if legacy.exists():
+                return legacy
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def open_login_window(port: int = DEFAULT_PORT,
+                      profile_dir: Path | None = None) -> None:
     """Open a visible Chrome on qoder.com for (re)login.
 
     Called from the settings dialog; the session cookie written by the login
     persists in the dedicated profile for headless fetches.
 
+    ``profile_dir``: the provider instance's own user-data-dir. None -> the
+    legacy fixed dir (callers without a provider identity).
+
     The fetch path keeps a HEADLESS helper Chrome on the debug port; opening
     a tab there would be invisible, so close it first (Browser.close flushes
     cookies to disk) and launch a visible window in its place.
+
+    Holds profile_op across close+spawn: a concurrent fetch() spawning
+    headless Chrome in the same instant would race this window for the
+    profile's singleton lock, and one of the two Chromes would die -- either
+    the window flashes and closes (user locked out of re-login) or the
+    fetch times out. A brief block is fine (user click).
     """
-    cdp = QoderCdp(port)
+    cdp = QoderCdp(port, profile_dir)
     exe = _find_browser()
     if not exe:
         raise RuntimeError("未找到 Chrome/Edge")
-    if cdp.is_alive():
-        close_browser(cdp)
-    subprocess.Popen(
-        [
-            exe,
-            f"--remote-debugging-port={port}",
-            f"--user-data-dir={_profile_dir()}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "https://qoder.com/account/usage",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    for _ in range(50):
+    with profile_op(profile_dir=cdp._profile_dir, timeout=5.0):
         if cdp.is_alive():
-            return
-        time.sleep(0.2)
+            if not close_browser(cdp):
+                # Browser wouldn't die: spawning the visible window now
+                # would just forward to the zombie and flash-close.
+                raise RuntimeError(
+                    "端口上的浏览器未能关闭，请稍后重试"
+                )
+        cdp._profile_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(
+            [
+                exe,
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={cdp._profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "https://qoder.com/account/usage",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if cdp.is_alive(timeout=0.5):
+                return
+            time.sleep(0.2)
     raise RuntimeError("登录窗口启动超时")
 
 
@@ -370,17 +536,46 @@ class QoderProvider(ProviderBase):
 
     def fetch(self) -> ProviderSnapshot:
         port = int(self.credentials.get("cdp_port", DEFAULT_PORT))
-        cdp = QoderCdp(port)
-        # If a Chrome is already alive on this port it's the visible login
-        # window (open_login_window killed the headless one before launching
-        # visible). Close it before spawning headless so the user isn't staring
-        # at a Chrome window we just stole focus onto, and so eval_fetch's
-        # navigation doesn't yank focus to whatever tab is foreground.
-        # Mirrors VolcengineProvider._fetch_locked's LOGIN_PORT pattern.
-        if cdp.is_alive(timeout=0.5):
-            close_browser(cdp)
-        cdp.spawn(headless=True)
-        results = cdp.eval_fetch()
+        # This instance's own profile dir -- multiple accounts of the same
+        # type must never share a Chrome user-data-dir (separate logins).
+        cdp = QoderCdp(port, profile_dir=_profile_dir(self.provider_id))
+        # The whole close-window / spawn-headless / fetch sequence must be
+        # atomic with respect to open_login_window(): Chrome's process
+        # singleton means overlapping spawn sequences kill one of the two
+        # Chromes ("browser flashes and dies"). ProfileBusy -> skip cycle.
+        try:
+            with profile_op(profile_dir=cdp._profile_dir):
+                if cdp.is_alive(timeout=0.5):
+                    if cdp.is_headless():
+                        # Leftover headless helper: reuse it -- eval_fetch
+                        # opens a fresh invisible tab, so there is no focus
+                        # stealing and no reason to kill/respawn Chrome
+                        # every cycle (mirrors volcengine, which also only
+                        # ever closes the visible login window).
+                        pass
+                    elif cdp.has_session_cookie():
+                        # The VISIBLE login window after a completed login:
+                        # auto-close it (so the user isn't staring at a
+                        # Chrome we'd otherwise steal focus onto) and go
+                        # back to the headless helper for the fetch.
+                        if not close_browser(cdp):
+                            # Window didn't die: spawning headless would
+                            # just forward to the zombie. Skip this cycle.
+                            raise LoginWindowOpen("登录窗口未能自动关闭")
+                        cdp.spawn(headless=True)
+                    else:
+                        # The user's visible login window is open and they
+                        # are mid-login. Killing it here re-locked them out
+                        # of re-login (the "browser opened then instantly
+                        # closed" bug). Skip the cycle; the settings
+                        # dialog's cookie probe auto-closes the window on
+                        # login, and a fetch after that runs the real data.
+                        raise LoginWindowOpen("Qoder 登录窗口打开中")
+                else:
+                    cdp.spawn(headless=True)
+                results = cdp.eval_fetch()
+        except ProfileBusy as e:
+            raise LoginWindowOpen("Qoder 浏览器操作进行中") from e
         if not results:
             raise RuntimeError("Qoder 返回为空")
 
