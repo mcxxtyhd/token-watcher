@@ -1,0 +1,24 @@
+{
+  "status": "finished",
+  "root": "D:\\workforce\\token-watcher\\package-preview\\ui-modern-20261214-13839454c17e-verified",
+  "cwd": "D:\\workforce\\token-watcher",
+  "command": [
+    "C:\\Python314\\python.exe",
+    "-B",
+    "-m",
+    "PyInstaller",
+    "--distpath",
+    "D:\\workforce\\token-watcher\\package-preview\\ui-modern-20261214-13839454c17e-verified\\dist",
+    "--workpath",
+    "D:\\workforce\\token-watcher\\package-preview\\ui-modern-20261214-13839454c17e-verified\\build",
+    "D:\\workforce\\token-watcher\\tokenWatch.spec"
+  ],
+  "cache": "D:\\workforce\\token-watcher\\package-preview\\ui-modern-20261214-13839454c17e-verified\\cache",
+  "log": "D:\\workforce\\token-watcher\\package-preview\\ui-modern-20261214-13839454c17e-verified\\build.log",
+  "result": "D:\\workforce\\token-watcher\\package-preview\\ui-modern-20261214-13839454c17e-verified\\build-result.json",
+  "exe": "D:\\workforce\\token-watcher\\package-preview\\ui-modern-20261214-13839454c17e-verified\\dist\\tokenWatch\\tokenWatch.exe",
+  "started_utc": "2026-12-14T08:42:13.876899+00:00",
+  "exit_code": 0,
+  "stdout_stderr": "combined; captured before process launch",
+  "ended_utc": "2026-12-14T08:43:14.643926+00:00"
+}
